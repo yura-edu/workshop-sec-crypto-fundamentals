@@ -1,0 +1,5 @@
+node_modules/
+dist/
+coverage/
+jest-results.json
+grader-report.json

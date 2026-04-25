@@ -1,0 +1,255 @@
+name: Grader
+
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  grade:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install dependencies
+        run: npm install
+
+      # ── Métrica: hashing_strength ──────────────────────────────────────────
+      - name: Check password hashing algorithm and cost
+        id: hashing_strength
+        run: |
+          HAS_BCRYPT=false
+          HAS_ARGON2=false
+          HIGH_COST=false
+
+          grep -rqiE "import.*bcrypt|require.*bcrypt" src/ --include="*.ts" 2>/dev/null && HAS_BCRYPT=true
+          grep -rqiE "import.*argon2|require.*argon2" src/ --include="*.ts" 2>/dev/null && HAS_ARGON2=true
+
+          # Check bcrypt cost ≥ 12
+          if $HAS_BCRYPT; then
+            if grep -rE "(saltRounds|COST_FACTOR|cost)\s*[=:]\s*(1[2-9]|[2-9][0-9])\b" src/ --include="*.ts" -q 2>/dev/null || \
+               grep -rE "hash\s*\([^,]+,\s*(1[2-9]|[2-9][0-9])\b" src/ --include="*.ts" -q 2>/dev/null || \
+               grep -rE "genSalt\s*\(\s*(1[2-9]|[2-9][0-9])\b" src/ --include="*.ts" -q 2>/dev/null; then
+              HIGH_COST=true
+            fi
+          fi
+
+          if $HAS_ARGON2; then
+            HIGH_COST=true  # argon2id is always strong
+          fi
+
+          if ($HAS_BCRYPT || $HAS_ARGON2) && $HIGH_COST; then
+            echo "score=1.0" >> "$GITHUB_OUTPUT"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "✅ Strong password hashing detected (bcrypt cost ≥ 12 or Argon2id)"
+          elif $HAS_BCRYPT && ! $HIGH_COST; then
+            echo "score=0.5" >> "$GITHUB_OUTPUT"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "❌ bcrypt found but cost < 12 — increase COST_FACTOR to at least 12"
+          else
+            echo "score=0.0" >> "$GITHUB_OUTPUT"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "❌ No strong password hashing found — use bcrypt (cost ≥ 12) or Argon2id"
+          fi
+
+      # ── Métrica: weak_crypto_detected ─────────────────────────────────────
+      - name: Scan for weak cryptographic algorithms
+        id: weak_crypto
+        run: |
+          FOUND=0
+
+          grep -rqiE "\bmd5\b" src/ --include="*.ts" 2>/dev/null && {
+            FOUND=$((FOUND+1))
+            echo "⚠️  MD5 detected in src/ — use SHA-256 or SHA-3"
+          }
+
+          grep -rqiE "\bsha1\b|sha-1\b" src/ --include="*.ts" 2>/dev/null && {
+            FOUND=$((FOUND+1))
+            echo "⚠️  SHA-1 detected in src/ — use SHA-256 or SHA-3"
+          }
+
+          grep -rqiE "\bdes\b|3des\b|des-ede\b" src/ --include="*.ts" 2>/dev/null && {
+            FOUND=$((FOUND+1))
+            echo "⚠️  DES/3DES detected in src/ — use AES-256"
+          }
+
+          grep -rqiE "\brc4\b|arcfour\b" src/ --include="*.ts" 2>/dev/null && {
+            FOUND=$((FOUND+1))
+            echo "⚠️  RC4 detected in src/ — use AES-256-GCM"
+          }
+
+          # Check for AES-ECB (no IV — no confidentiality for patterns)
+          grep -rqiE "aes-[0-9]+-ecb" src/ --include="*.ts" 2>/dev/null && {
+            FOUND=$((FOUND+1))
+            echo "⚠️  AES-ECB detected — use AES-256-GCM"
+          }
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "score=1.0" >> "$GITHUB_OUTPUT"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "✅ No weak crypto algorithms detected"
+          else
+            echo "score=0.0" >> "$GITHUB_OUTPUT"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "❌ $FOUND weak crypto pattern(s) found"
+          fi
+
+      # ── Métrica: secrets_detected ──────────────────────────────────────────
+      - name: Check for hardcoded cryptographic secrets
+        id: secrets
+        run: |
+          FOUND=0
+
+          # Hardcoded hex key (≥16 hex chars assigned to variable named key/secret/iv)
+          if grep -rE "(key|secret|KEY|SECRET)\s*=\s*['\"][0-9a-fA-F]{16,}['\"]" src/ --include="*.ts" -q 2>/dev/null; then
+            FOUND=$((FOUND+1))
+            echo "⚠️  Hardcoded hex key detected"
+          fi
+
+          # Hardcoded IV (≥8 hex chars)
+          if grep -rE "\biv\s*=\s*['\"][0-9a-fA-F]{8,}['\"]" src/ --include="*.ts" -q 2>/dev/null; then
+            FOUND=$((FOUND+1))
+            echo "⚠️  Hardcoded IV detected — IVs must be random per encrypt() call"
+          fi
+
+          # Fixed salt for bcrypt (not using genSalt)
+          if grep -rE "bcrypt\.hash\s*\([^,]+,\s*['\"][^\$]" src/ --include="*.ts" -q 2>/dev/null; then
+            FOUND=$((FOUND+1))
+            echo "⚠️  bcrypt called with string salt instead of numeric cost"
+          fi
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "score=1.0" >> "$GITHUB_OUTPUT"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "✅ No hardcoded secrets detected"
+          else
+            echo "score=0.0" >> "$GITHUB_OUTPUT"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "❌ $FOUND hardcoded secret(s) found"
+          fi
+
+      # ── Métrica: test_pass_rate + test_coverage ────────────────────────────
+      - name: Run tests with coverage
+        id: test_run
+        run: |
+          set +e
+          npx jest --json --outputFile=jest-results.json --coverage --coverageReporters=json-summary 2>&1
+          TEST_EXIT=$?
+          set -e
+
+          if [ ! -f "jest-results.json" ]; then
+            echo "score=0.0"    >> "$GITHUB_OUTPUT"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "coverage=0.0" >> "$GITHUB_OUTPUT"
+            echo "cov_passed=false" >> "$GITHUB_OUTPUT"
+            echo "❌ jest-results.json not found"
+            exit 0
+          fi
+
+          TOTAL=$(node -e "try{const r=require('./jest-results.json');console.log(r.numTotalTests||0)}catch(e){console.log(0)}")
+          PASSED=$(node -e "try{const r=require('./jest-results.json');console.log(r.numPassedTests||0)}catch(e){console.log(0)}")
+
+          # Test pass rate
+          if [ "$TOTAL" -eq 0 ]; then
+            echo "score=0.0"    >> "$GITHUB_OUTPUT"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "❌ No tests found"
+          elif [ "$TEST_EXIT" -eq 0 ]; then
+            echo "score=1.0"   >> "$GITHUB_OUTPUT"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "✅ All $TOTAL tests pass"
+          else
+            RATE=$(node -e "console.log(($PASSED/$TOTAL).toFixed(3))")
+            echo "score=$RATE"  >> "$GITHUB_OUTPUT"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "❌ $PASSED/$TOTAL tests pass"
+          fi
+
+          # Coverage
+          if [ -f "coverage/coverage-summary.json" ]; then
+            COV=$(node -e "
+              try {
+                const s = require('./coverage/coverage-summary.json');
+                console.log((s.total.lines.pct / 100).toFixed(3));
+              } catch(e) { console.log(0); }
+            ")
+            echo "coverage=$COV" >> "$GITHUB_OUTPUT"
+            COV_PCT=$(node -e "console.log(Math.round(parseFloat('$COV') * 100))")
+            if [ "$COV_PCT" -ge 85 ]; then
+              echo "cov_passed=true" >> "$GITHUB_OUTPUT"
+              echo "✅ Test coverage: $COV_PCT% (need ≥ 85%)"
+            else
+              echo "cov_passed=false" >> "$GITHUB_OUTPUT"
+              echo "❌ Test coverage: $COV_PCT% (need ≥ 85%)"
+            fi
+          else
+            echo "coverage=null"      >> "$GITHUB_OUTPUT"
+            echo "cov_passed=false"   >> "$GITHUB_OUTPUT"
+            echo "⚠️  Coverage report not generated"
+          fi
+
+      # ── Reporte final ──────────────────────────────────────────────────────
+      - name: Build grader report
+        run: |
+          COV="${{ steps.test_run.outputs.coverage }}"
+          COV_PASSED="${{ steps.test_run.outputs.cov_passed }}"
+          [ -z "$COV" ]        && COV="null"
+          [ -z "$COV_PASSED" ] && COV_PASSED="false"
+
+          cat > grader-report.json << EOF
+          {
+            "schemaVersion": "1.0",
+            "templateSlug": "sec-crypto-fundamentals",
+            "runId": "${{ github.run_id }}",
+            "sha": "${{ github.sha }}",
+            "metrics": [
+              {
+                "metricKey": "test_pass_rate",
+                "score": ${{ steps.test_run.outputs.score }},
+                "passed": ${{ steps.test_run.outputs.passed }},
+                "unavailable": false
+              },
+              {
+                "metricKey": "hashing_strength",
+                "score": ${{ steps.hashing_strength.outputs.score }},
+                "passed": ${{ steps.hashing_strength.outputs.passed }},
+                "unavailable": false
+              },
+              {
+                "metricKey": "weak_crypto_detected",
+                "score": ${{ steps.weak_crypto.outputs.score }},
+                "passed": ${{ steps.weak_crypto.outputs.passed }},
+                "unavailable": false
+              },
+              {
+                "metricKey": "test_coverage",
+                "score": $COV,
+                "passed": $COV_PASSED,
+                "unavailable": false
+              },
+              {
+                "metricKey": "secrets_detected",
+                "score": ${{ steps.secrets.outputs.score }},
+                "passed": ${{ steps.secrets.outputs.passed }},
+                "unavailable": false
+              }
+            ]
+          }
+          EOF
+          cat grader-report.json
+
+      - name: Upload grader report
+        uses: actions/upload-artifact@v4
+        with:
+          name: grader-report
+          path: grader-report.json

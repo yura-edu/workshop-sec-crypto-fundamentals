@@ -1,0 +1,68 @@
+{
+  "schemaVersion": "1.0",
+  "templateSlug": "sec-crypto-fundamentals",
+  "evaluationBlocks": [
+    {
+      "blockId": "auto",
+      "evaluationType": "automated_pipeline",
+      "metrics": [
+        {
+          "metricKey": "test_pass_rate",
+          "worker": "MetricsWorker",
+          "weight": 30,
+          "threshold": 1.0,
+          "config": {
+            "tool": "jest",
+            "requireAll": true
+          }
+        },
+        {
+          "metricKey": "hashing_strength",
+          "worker": "SASTWorker",
+          "weight": 25,
+          "threshold": 1.0,
+          "config": {
+            "algorithms": ["bcrypt", "argon2"],
+            "minCostFactor": 12,
+            "targetFiles": ["src/**/*"]
+          }
+        },
+        {
+          "metricKey": "weak_crypto_detected",
+          "worker": "SASTWorker",
+          "weight": 20,
+          "threshold": 0,
+          "config": {
+            "forbiddenPatterns": ["md5", "sha1", "des", "rc4"],
+            "caseInsensitive": true,
+            "targetFiles": ["src/**/*"]
+          }
+        },
+        {
+          "metricKey": "test_coverage",
+          "worker": "MetricsWorker",
+          "weight": 15,
+          "threshold": 0.85,
+          "config": {
+            "tool": "jest",
+            "targetFiles": ["src/crypto/**/*"],
+            "coverageType": "line"
+          }
+        },
+        {
+          "metricKey": "secrets_detected",
+          "worker": "SASTWorker",
+          "weight": 10,
+          "threshold": 0,
+          "config": {
+            "patterns": [
+              "key\\s*=\\s*['\"][0-9a-fA-F]{16,}['\"]",
+              "iv\\s*=\\s*['\"][0-9a-fA-F]+['\"]"
+            ],
+            "targetFiles": ["src/**/*"]
+          }
+        }
+      ]
+    }
+  ]
+}
